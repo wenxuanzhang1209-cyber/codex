@@ -33,6 +33,10 @@ class MessageRouter:
         self._pending_turn_notifications: dict[str, deque[Notification]] = {}
         self._goal_operations: dict[str, _GoalOperationState] = {}
         self._global_notifications: queue.Queue[NotificationQueueItem] = queue.Queue()
+        # Set once the reader thread has exited. Queues stay readable so callers
+        # can drain what already arrived, but nothing new can ever be enqueued,
+        # so a read that finds one empty has to raise instead of waiting.
+        self._transport_failure: BaseException | None = None
 
     def create_response_waiter(self, request_id: str) -> queue.Queue[ResponseQueueItem]:
         """Register a one-shot queue for a JSON-RPC response id."""
@@ -48,13 +52,32 @@ class MessageRouter:
         with self._lock:
             self._response_waiters.pop(request_id, None)
 
-    def next_global_notification(self) -> Notification:
-        """Block until the next notification that is not scoped to a turn."""
+    def _next_notification(self, notifications: queue.Queue[NotificationQueueItem]) -> Notification:
+        """Return the next queued notification, raising once nothing can arrive.
 
-        item = self._global_notifications.get()
+        ``fail_all`` appends the transport failure to every queue it knows about,
+        so a caller blocked here is always woken. A caller that arrives *after*
+        that failure has already been drained would otherwise wait on a queue the
+        dead reader thread can never fill again.
+        """
+
+        with self._lock:
+            failure = self._transport_failure
+        if failure is not None:
+            try:
+                item = notifications.get_nowait()
+            except queue.Empty:
+                raise failure from None
+        else:
+            item = notifications.get()
         if isinstance(item, BaseException):
             raise item
         return item
+
+    def next_global_notification(self) -> Notification:
+        """Block until the next notification that is not scoped to a turn."""
+
+        return self._next_notification(self._global_notifications)
 
     def register_login(self, login_id: str) -> None:
         """Register a queue for one interactive login attempt."""
@@ -81,10 +104,7 @@ class MessageRouter:
             login_queue = self._login_notifications.get(login_id)
         if login_queue is None:
             raise RuntimeError(f"login {login_id!r} is not registered for waiting")
-        item = login_queue.get()
-        if isinstance(item, BaseException):
-            raise item
-        return item
+        return self._next_notification(login_queue)
 
     def register_turn(self, turn_id: str) -> None:
         """Register a queue for a turn stream and replay early events."""
@@ -113,10 +133,7 @@ class MessageRouter:
             turn_queue = self._turn_notifications.get(turn_id)
         if turn_queue is None:
             raise RuntimeError(f"turn {turn_id!r} is not registered for streaming")
-        item = turn_queue.get()
-        if isinstance(item, BaseException):
-            raise item
-        return item
+        return self._next_notification(turn_queue)
 
     def register_goal(self, thread_id: str) -> _GoalOperationState:
         """Register one thread-scoped logical goal operation before it starts."""
@@ -218,6 +235,7 @@ class MessageRouter:
         """Wake every blocked waiter when the reader thread exits."""
 
         with self._lock:
+            self._transport_failure = exc
             response_waiters = list(self._response_waiters.values())
             self._response_waiters.clear()
             login_queues = list(self._login_notifications.values())
